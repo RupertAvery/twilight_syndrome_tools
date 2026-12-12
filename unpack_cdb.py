@@ -172,6 +172,65 @@ def write_font(odir, nn, items, want_png):
     return {"kind": "font", "glyphs": len(glyphs)}
 
 
+# Headerless 8bpp animation frames in HITO/AFRM.CDB and HITO/SIKFORM.CDB
+# (PSDB containers: item 0 = ID table, 512-byte items = 256-colour palettes,
+#  everything else = raw 8bpp pixels whose size gives the frame shape).
+FRAME_SHAPES = {16384: (128, 128), 14336: (128, 112), 8192: (64, 128),
+                30720: (128, 240), 2048: (32, 64)}
+
+
+def is_frame_set(items):
+    return len(items) > 2 and sum(len(s) in FRAME_SHAPES for s in items) >= 0.5 * len(items)
+
+
+def frame_palettes(items):
+    return [bytes(s) for s in items if len(s) == 512]
+
+
+def write_frames(odir, nn, items, want_png, fallback_pals):
+    """Entries without their own palettes borrow the first palette set of the
+    same CDB (verified visually for AFRM entries 16-40: same character)."""
+    pals = frame_palettes(items)
+    borrowed = not pals
+    if borrowed:
+        pals = fallback_pals
+    if not pals:
+        return {"kind": "frames", "frames": 0, "note": "no palette available"}
+    fdir = os.path.join(odir, f"{nn}_frames")
+    os.makedirs(fdir, exist_ok=True)
+    if not borrowed:
+        open(os.path.join(fdir, "palettes.bin"), "wb").write(b"".join(pals))
+    frames = [(k, s) for k, s in enumerate(items) if len(s) in FRAME_SHAPES]
+    rec = {"kind": "frames", "frames": len(frames), "palettes": len(pals),
+           "palette_source": "borrowed: first palette set in this CDB" if borrowed else "own"}
+    if not want_png:
+        return rec
+    pal = [color15(v, alpha=True) for v in struct.unpack("<256H", pals[0])]
+    rendered = []
+    for k, s in frames:
+        w, h = FRAME_SHAPES[len(s)]
+        rows = [b"".join(pal[b] for b in s[y * w:(y + 1) * w]) for y in range(h)]
+        write_png(os.path.join(fdir, f"{k:03}.png"), w, h, rows)
+        rendered.append((w, h, rows))
+    # contact sheet, 16 per row, cells sized to the largest frame
+    cw, ch, cols = max(r[0] for r in rendered), max(r[1] for r in rendered), 16
+    sheet = [bytearray(cols * cw * 4) for _ in range(((len(rendered) + cols - 1) // cols) * ch)]
+    for i, (w, h, rows) in enumerate(rendered):
+        gx, gy = i % cols * cw, i // cols * ch
+        for y in range(h):
+            sheet[gy + y][gx * 4:(gx + w) * 4] = rows[y]
+    write_png(os.path.join(odir, f"{nn}_sheet.png"), cols * cw, len(sheet), [bytes(r) for r in sheet])
+    # one frame under every palette (lighting variants)
+    w, h = FRAME_SHAPES[len(frames[0][1])]
+    strip = [bytearray(len(pals) * w * 4) for _ in range(h)]
+    for p, praw in enumerate(pals):
+        pp = [color15(v, alpha=True) for v in struct.unpack("<256H", praw)]
+        for y in range(h):
+            strip[y][p * w * 4:(p + 1) * w * 4] = b"".join(pp[b] for b in frames[0][1][y * w:(y + 1) * w])
+    write_png(os.path.join(fdir, "palette_variants.png"), len(pals) * w, h, [bytes(r) for r in strip])
+    return rec
+
+
 def stitch(odir, nn, tims):
     """tims: [(stream_no, tim)] in order. Join 240-high strips into 320-wide screens."""
     made, acc = [], []
@@ -197,6 +256,7 @@ def unpack_one(job):
     os.makedirs(odir, exist_ok=True)
     buf = open(cdb_path, "rb").read()
     manifest = []
+    fallback_pals = None          # first PSDB palette set, computed on demand
     for idx, d in read_entries(buf):
         nn = f"{idx:02}"
         if not d:
@@ -210,6 +270,12 @@ def unpack_one(job):
             rec.update(write_font(odir, nn, items, want_png))
             manifest.append(rec)
             continue
+        if kind == "psdb" and is_frame_set(items):
+            if fallback_pals is None:
+                fallback_pals = next((p for p in (frame_palettes(items_psdb(e) or [])
+                                                  for _, e in read_entries(buf)
+                                                  if e.startswith(b"PSDB")) if p), [])
+            rec.update(write_frames(odir, nn, items, want_png, fallback_pals))
         tims, data = [], 0
         for sno, s in enumerate(items):
             t = parse_tim(s)
@@ -249,7 +315,9 @@ def unpack_one(job):
         json.dump(manifest, f, indent=1)
     n_img = sum(len(r.get("images", [])) for r in manifest)
     n_scr = sum(len(r.get("screens", [])) for r in manifest)
-    return f"{os.path.relpath(cdb_path)}: {len(manifest)} entries, {n_img} images, {n_scr} screens"
+    n_frm = sum(r.get("frames", 0) for r in manifest)
+    return (f"{os.path.relpath(cdb_path)}: {len(manifest)} entries, {n_img} images, "
+            f"{n_scr} screens, {n_frm} frames")
 
 
 def main():

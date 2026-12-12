@@ -23,16 +23,33 @@ SECTOR = 2048
 
 
 # ------------------------------------------------------------------ CDB
-def read_table(buf):
-    """Return [(start_sector, sector_count), ...] from a CDB image."""
+def _table(buf, fmt):
+    size = struct.calcsize(fmt)
     table, off = [], 0
-    while off + 4 <= SECTOR:
-        start, count = struct.unpack_from("<HH", buf, off)
+    while off + size <= SECTOR:
+        start, count = struct.unpack_from(fmt, buf, off)
         if start == 0:
             break
         table.append((start, count))
-        off += 4
+        off += size
     return table
+
+
+def _table_fits(table, buf):
+    return bool(table) and max(s + c for s, c in table) * SECTOR <= len(buf) + SECTOR \
+        and any(c for _, c in table)
+
+
+def read_table(buf):
+    """Return [(start_sector, sector_count), ...] from a CDB image.
+
+    Most CDBs use u16 pairs; some (e.g. HITO/SIKFORM.CDB) use u32 pairs.
+    """
+    t16 = _table(buf, "<HH")
+    if _table_fits(t16, buf) and all(c for _, c in t16[:1]):
+        return t16
+    t32 = _table(buf, "<II")
+    return t32 if _table_fits(t32, buf) else t16
 
 
 def read_entries(buf):
