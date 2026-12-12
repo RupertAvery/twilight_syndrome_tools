@@ -1,0 +1,5 @@
+*.cdb
+*.bin
+*.cue
+extracted/**
+__pycache__
